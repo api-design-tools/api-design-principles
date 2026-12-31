@@ -12,6 +12,7 @@ from api_validator import (
     load_spec,
     main,
     parse_simple_yaml,
+    resolve_ref,
     validate_spec,
 )
 
@@ -218,6 +219,95 @@ class TestAPIDesignValidator(unittest.TestCase):
         diff_res = diff_specs(base_doc, head_doc)
         self.assertFalse(diff_res["passed"])
         self.assertGreaterEqual(diff_res["breaking_changes"], 2)
+
+    def test_external_yaml_reference_origins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            schemas = root / "schemas"
+            schemas.mkdir()
+            entry = {
+                "order": {"$ref": "./schemas/Order.yaml#/Order"},
+                "again": {"$ref": "./schemas/Order.yaml#/Order"},
+            }
+            (root / "api.json").write_text(json.dumps(entry), encoding="utf-8")
+            (schemas / "Order.yaml").write_text(
+                'Order:\n'
+                '  type: object\n'
+                '  properties:\n'
+                '    id:\n'
+                '      $ref: "#/LocalId"\n'
+                '    amount:\n'
+                '      $ref: "./money.json#/Money"\n'
+                'LocalId:\n'
+                '  type: string\n',
+                encoding="utf-8",
+            )
+            (schemas / "money.json").write_text(
+                json.dumps({"Money": {"type": "integer"}}), encoding="utf-8"
+            )
+            doc = load_spec(root / "api.json")
+            order = resolve_ref(doc, doc["order"])
+            self.assertIs(order, resolve_ref(doc, doc["again"]))
+            self.assertEqual(resolve_ref(doc, order["properties"]["id"]), {"type": "string"})
+            self.assertEqual(resolve_ref(doc, order["properties"]["amount"]), {"type": "integer"})
+
+    def test_external_reference_pointer_escapes_and_whole_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "schema.json").write_text(
+                json.dumps({"a/b~c": {"type": "integer"}}), encoding="utf-8"
+            )
+            entry = {
+                "part": {"$ref": "./schema.json#/a~1b~0c"},
+                "whole": {"$ref": "./schema.json"},
+            }
+            (root / "api.json").write_text(json.dumps(entry), encoding="utf-8")
+            doc = load_spec(root / "api.json")
+            whole = resolve_ref(doc, doc["whole"])
+            self.assertEqual(whole, {"a/b~c": {"type": "integer"}})
+            self.assertIs(resolve_ref(doc, doc["part"]), whole["a/b~c"])
+
+    def test_external_reference_missing_file_or_field_is_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "schema.json").write_text('{"Order": {}}', encoding="utf-8")
+            entry = {
+                "file": {"$ref": "./missing.json#/Order"},
+                "field": {"$ref": "./schema.json#/Missing"},
+            }
+            (root / "api.json").write_text(json.dumps(entry), encoding="utf-8")
+            doc = load_spec(root / "api.json")
+            for ref in (doc["file"], doc["field"]):
+                self.assertIs(resolve_ref(doc, ref), ref)
+
+    def test_external_reference_cycle_terminates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "api.json").write_text('{"item": {"$ref": "./a.json"}}', encoding="utf-8")
+            (root / "a.json").write_text('{"$ref": "./b.json"}', encoding="utf-8")
+            (root / "b.json").write_text('{"$ref": "./a.json"}', encoding="utf-8")
+            doc = load_spec(root / "api.json")
+            result = resolve_ref(doc, doc["item"])
+            self.assertIsNot(result, doc["item"])
+            self.assertIn(result.get("$ref"), ("./a.json", "./b.json"))
+
+    def test_diff_finds_changes_inside_split_schemas(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entry = json.loads(self.good_spec.read_text(encoding="utf-8"))
+            schemas = entry["components"]["schemas"]
+            order = schemas.pop("Order")
+            schemas["Order"] = {"$ref": "./order.json"}
+            for revision in ("base", "head"):
+                directory = root / revision
+                directory.mkdir()
+                if revision == "head":
+                    del order["properties"]["status"]
+                (directory / "api.json").write_text(json.dumps(entry), encoding="utf-8")
+                (directory / "order.json").write_text(json.dumps(order), encoding="utf-8")
+            base = load_spec(root / "base" / "api.json")
+            head = load_spec(root / "head" / "api.json")
+            self.assertGreater(diff_specs(base, head)["breaking_changes"], 0)
 
 
 if __name__ == "__main__":
