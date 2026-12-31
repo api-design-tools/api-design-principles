@@ -16,6 +16,7 @@ import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import unquote
 
 BASE_DIR = Path(__file__).resolve().parent
 RULES_PATH = BASE_DIR / "rules.json"
@@ -286,15 +287,19 @@ def load_rules(path: Path = RULES_PATH) -> Dict[str, Any]:
         return json.load(fh)
 
 
-def load_spec(spec_path: Path) -> Dict[str, Any]:
+def _read_document(spec_path: Path) -> Dict[str, Any]:
     raw = spec_path.read_text(encoding="utf-8")
     suffix = spec_path.suffix.lower()
     if suffix in {".yaml", ".yml"} or raw.lstrip().startswith(("openapi:", "swagger:")):
         try:
             import yaml  # type: ignore
-            data = yaml.safe_load(raw)
         except ImportError:
             data = parse_simple_yaml(raw)
+        else:
+            try:
+                data = yaml.safe_load(raw)
+            except yaml.YAMLError as exc:
+                raise ValueError(f"Invalid YAML in '{spec_path}': {exc}") from exc
         if not isinstance(data, dict):
             raise ValueError(f"Spec '{spec_path}' did not parse into an object.")
         return data
@@ -302,6 +307,59 @@ def load_spec(spec_path: Path) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"Spec '{spec_path}' root must be a JSON object.")
     return data
+
+
+class _Spec(dict):
+    """Keep file locations and the document cache out of the OpenAPI data."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(_read_document(path))
+        self.path = path
+        self.documents: Dict[Path, Dict[str, Any]] = {path: self}
+        self.origins: Dict[int, Path] = {}
+
+    def document_for(self, obj: dict, filename: str) -> Optional[Path]:
+        source = self.origins.get(id(obj), self.path)
+        if not filename:
+            return source
+        name = unquote(filename)
+        if ":" in name or "\\" in name or name.startswith("/") or "?" in name:
+            return None
+        try:
+            path = (source.parent / name).resolve()
+            if not path.is_relative_to(self.path.parent) or path.suffix.lower() not in {
+                ".json", ".yaml", ".yml"
+            }:
+                return None
+            if path in self.documents:
+                return path
+            if not path.is_file():
+                return None
+            data = _read_document(path)
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+        self.documents[path] = data
+        # A caller may resolve a nested property later, still passing the entry spec.
+        # Record where each reference lives, including those in arrays or YAML aliases.
+        pending: List[Any] = [data]
+        visited: Set[int] = set()
+        while pending:
+            node = pending.pop()
+            if not isinstance(node, (dict, list)) or id(node) in visited:
+                continue
+            visited.add(id(node))
+            if isinstance(node, dict):
+                if "$ref" in node:
+                    self.origins[id(node)] = path
+                pending.extend(node.values())
+            else:
+                pending.extend(node)
+        return path
+
+
+def load_spec(spec_path: Path) -> Dict[str, Any]:
+    return _Spec(spec_path.resolve())
 
 
 def load_config(config_path: Optional[Path], preset: Optional[str] = None) -> Dict[str, Any]:
@@ -333,22 +391,37 @@ def load_config(config_path: Optional[Path], preset: Optional[str] = None) -> Di
 def resolve_ref(doc: Dict[str, Any], obj: Any, seen: Optional[Set[str]] = None) -> Any:
     if seen is None:
         seen = set()
-    if not isinstance(obj, dict):
-        return obj
-    ref = obj.get("$ref")
-    if not isinstance(ref, str) or not ref.startswith("#/"):
-        return obj
-    if ref in seen:
-        return obj
-    seen.add(ref)
-    target: Any = doc
-    for part in ref[2:].split("/"):
-        part = part.replace("~1", "/").replace("~0", "~")
-        if isinstance(target, dict) and part in target:
-            target = target[part]
-        else:
+    while isinstance(obj, dict) and isinstance(obj.get("$ref"), str):
+        ref = obj["$ref"]
+        filename, _, fragment = ref.partition("#")
+        pointer = unquote(fragment)
+        if not ref or (pointer and not pointer.startswith("/")):
             return obj
-    return resolve_ref(doc, target, seen)
+        target: Any = doc
+        key = ref
+        if isinstance(doc, _Spec):
+            path = doc.document_for(obj, filename)
+            if path is None:
+                return obj
+            target = doc.documents[path]
+            key = path.as_uri() + "#" + pointer
+        elif filename:
+            return obj
+        if key in seen:
+            return obj
+        seen.add(key)
+        for token in pointer.split("/")[1:]:
+            part = token.replace("~1", "/").replace("~0", "~")
+            if isinstance(target, dict) and part in target:
+                target = target[part]
+            elif isinstance(target, list) and re.fullmatch(r"0|[1-9][0-9]*", part):
+                if len(part) > len(str(len(target))) or int(part) >= len(target):
+                    return obj
+                target = target[int(part)]
+            else:
+                return obj
+        obj = target
+    return obj
 
 
 def merge_parameters(
@@ -1004,10 +1077,15 @@ def validate_spec(
     }
 
 
-def _extract_schema_props(doc: Dict[str, Any], schema: Any) -> Tuple[Dict[str, Dict[str, Any]], Set[str]]:
+def _extract_schema_props(
+    doc: Dict[str, Any], schema: Any, visited: Optional[Set[int]] = None
+) -> Tuple[Dict[str, Dict[str, Any]], Set[str]]:
+    if visited is None:
+        visited = set()
     resolved = resolve_ref(doc, schema)
-    if not isinstance(resolved, dict):
+    if not isinstance(resolved, dict) or id(resolved) in visited:
         return {}, set()
+    visited.add(id(resolved))
     props: Dict[str, Dict[str, Any]] = {}
     req: Set[str] = set()
     if isinstance(resolved.get("required"), list):
@@ -1021,7 +1099,7 @@ def _extract_schema_props(doc: Dict[str, Any], schema: Any) -> Tuple[Dict[str, D
     for comp in ("allOf",):
         if isinstance(resolved.get(comp), list):
             for sub in resolved[comp]:
-                sub_p, sub_r = _extract_schema_props(doc, sub)
+                sub_p, sub_r = _extract_schema_props(doc, sub, visited)
                 props.update(sub_p)
                 req.update(sub_r)
     return props, req

@@ -55,6 +55,13 @@ python3 api_validator.py --diff base.openapi.yaml head.openapi.yaml --format mar
 python3 api_validator.py --spec openapi.json --format sarif --output api-design.sarif
 ```
 
+For split specs, point `--spec` or `--diff` at the entry files. For example,
+`$ref: './schemas/Order.yaml#/Order'` selects the `Order` key in a neighboring
+`schemas` directory. Nested references are relative to the file containing
+them. Omit the fragment to reference a whole JSON or YAML object.
+The CLI reads local files within the entry file's directory tree only.
+Missing files, unknown pointers and remote URLs stay unresolved.
+
 You can also paste or upload any OpenAPI JSON or YAML file in the [Interactive Browser Validator](https://api-design-tools.github.io/api-design-principles/).
 
 ## GitHub Action for pull requests
